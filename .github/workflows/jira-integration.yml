@@ -1,0 +1,156 @@
+
+name: GitHub Jira Integration
+
+on:
+  push:
+    branches:
+      - '**'
+
+permissions: {}
+
+jobs:
+  update-jira:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Actualizar ticket de Jira
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_FIELD_ID: ${{ secrets.JIRA_FIELD_ID }}
+          JIRA_REVIEWER_ID: ${{ secrets.JIRA_REVIEWER_ID }}
+
+        run: |
+          python3 <<'PY'
+          import os
+          import re
+          import json
+          import base64
+          import urllib.request
+          import urllib.error
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+
+          branch = os.environ["GITHUB_REF_NAME"]
+          commit = event.get("head_commit")
+
+          if not commit or event.get("deleted"):
+              print("No hay commit para procesar.")
+              raise SystemExit(0)
+
+          message = commit["message"]
+          author = commit["author"]["name"]
+          url = commit["url"]
+
+          match = re.search(r'\bTSA-\d+\b', branch)
+
+          if not match:
+              match = re.search(r'\bTSA-\d+\b', message)
+
+          if not match:
+              print("No se encontro clave Jira.")
+              print("No se modificaron tickets.")
+              raise SystemExit(0)
+
+          ticket = match.group()
+          print(f"Ticket detectado: {ticket}")
+
+          base = os.environ["JIRA_BASE_URL"].rstrip("/")
+          email = os.environ["JIRA_EMAIL"]
+          token = os.environ["JIRA_API_TOKEN"]
+          field = os.environ["JIRA_FIELD_ID"]
+          reviewer = os.environ["JIRA_REVIEWER_ID"]
+
+          auth = base64.b64encode(
+              f"{email}:{token}".encode()
+          ).decode()
+
+          def api(method, path, data=None):
+              body = json.dumps(data).encode() if data is not None else None
+
+              request = urllib.request.Request(
+                  base + "/rest/api/3/" + path,
+                  data=body,
+                  method=method,
+                  headers={
+                      "Authorization": "Basic " + auth,
+                      "Accept": "application/json",
+                      "Content-Type": "application/json"
+                  }
+              )
+
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      result = response.read()
+                      return json.loads(result) if result else {}
+              except urllib.error.HTTPError as error:
+                  raise SystemExit(
+                      f"Error de Jira: HTTP {error.code} ({method})"
+                  ) from None
+
+          issue = api("GET", f"issue/{ticket}?fields=status")
+          status = issue["fields"]["status"]["name"]
+
+          transition = None
+
+          if status.lower() != "code review":
+              transitions = api(
+                  "GET", f"issue/{ticket}/transitions"
+              )
+
+              transition = next(
+                  (t["id"] for t in transitions["transitions"]
+                   if t["to"]["name"].lower() == "code review"),
+                  None
+              )
+
+              if not transition:
+                  raise SystemExit("Transicion Code Review no disponible.")
+
+          lines = [
+              "Commit recibido desde GitHub",
+              f"Autor: {author}",
+              f"Rama: {branch}",
+              f"Mensaje: {message}",
+              f"Enlace: {url}"
+          ]
+
+          comment = {
+              "body": {
+                  "type": "doc",
+                  "version": 1,
+                  "content": [
+                      {
+                          "type": "paragraph",
+                          "content": [
+                              {"type": "text", "text": line}
+                          ]
+                      }
+                      for item in lines
+                      for line in item.splitlines()
+                      if line
+                  ]
+              }
+          }
+
+          api("POST", f"issue/{ticket}/comment", comment)
+          print("Comentario agregado correctamente.")
+
+          if transition:
+              api("POST", f"issue/{ticket}/transitions", {
+                  "transition": {"id": transition}
+              })
+
+          print("Estado Code Review confirmado.")
+
+          api("PUT", f"issue/{ticket}", {
+              "fields": {
+                  field: [{"accountId": reviewer}]
+              }
+          })
+
+          print("Code Reviewer asignado correctamente.")
+          print("Integracion completada exitosamente.")
+          PY
